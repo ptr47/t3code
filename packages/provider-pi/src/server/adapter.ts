@@ -72,6 +72,7 @@ import {
   STREAMED_TOOL_JSON_SCAN_LIMIT,
 } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { hasAsyncBashWork } from "./asyncBash.ts";
 import {
   parsePiCompactCommand,
   parsePiDiscoveredCommands,
@@ -4347,13 +4348,16 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             pendingWake !== null ||
             piAsyncRuns.size > 0 ||
             asyncCompletionWakeHolds.size > 0 ||
-            hasOutlivedOpenTools(),
+            hasOutlivedOpenTools() ||
+            hasAsyncBashWork(sessionEntity.extensionStatuses),
         ),
         hasPendingBackgroundWorkForThread: (providerThread, probe) =>
           Effect.sync(
             () =>
               (pendingWake !== null && pendingWake.state.providerThread.id === providerThread.id) ||
               hasOutlivedOpenTools(providerThread.id) ||
+              (threadState?.providerThread.id === providerThread.id &&
+                hasAsyncBashWork(sessionEntity.extensionStatuses)) ||
               (probe?.includeSubagents === true &&
                 ([...piAsyncRuns.values()].some(
                   (run) => run.turn.turnInput.providerThread.id === providerThread.id,

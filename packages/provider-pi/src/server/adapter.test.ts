@@ -363,6 +363,39 @@ describe("PiAdapter", () => {
     }),
   );
 
+  piTest(
+    "keeps the Pi session loaded for async-bash until its status clears",
+    Effect.gen(function* () {
+      const { fake, harness, thread } = yield* openPi();
+      const providerThread = thread.currentProviderThread();
+      const otherThread = { ...providerThread, id: ProviderThreadId.make("other-provider-thread") };
+      assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+
+      yield* fake.emit(pi.status("async-bash", "Background bash · 1 running"));
+      yield* harness.awaitEventOf("provider_session.updated", (event) =>
+        (event.providerSession.extensionStatuses ?? []).some(
+          (status) => status.key === "async-bash",
+        ),
+      );
+      assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
+      assert.isTrue(yield* harness.session.hasPendingBackgroundWorkForThread!(providerThread));
+      assert.isFalse(yield* harness.session.hasPendingBackgroundWorkForThread!(otherThread));
+
+      const fresh = afterEvents(harness);
+      yield* fake.emit(pi.status("async-bash", undefined));
+      yield* harness.awaitEventOf(
+        "provider_session.updated",
+        (event) =>
+          fresh(event) &&
+          !(event.providerSession.extensionStatuses ?? []).some(
+            (status) => status.key === "async-bash",
+          ),
+      );
+      assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+      assert.isFalse(yield* harness.session.hasPendingBackgroundWorkForThread!(providerThread));
+    }),
+  );
+
   piEach(
     ["model error", "rejected prompt", "failed compact"] as const,
     "keeps extension status through a reusable %s and the next turn",
