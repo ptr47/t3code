@@ -5,8 +5,6 @@ import * as NodeOS from "node:os";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
-import { t3CodeOrchestrationSections } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
 import {
   PI_T3_COMPACTION_EXTENSION_SOURCE,
@@ -102,8 +100,8 @@ describe("Pi orchestration prompt section", () => {
       assert.isDefined(result);
       assert.isTrue(result!.systemPrompt.startsWith(`${event.systemPrompt}\n\n`));
       assert.include(result!.systemPrompt, "orchestrator_capabilities");
-      assert.include(result!.systemPrompt, PULL_REQUEST_LINKING_INSTRUCTIONS);
-      assert.include(result!.systemPrompt, "## T3 Code browser");
+      assert.notInclude(result!.systemPrompt, "pull_request_linking");
+      assert.notInclude(result!.systemPrompt, "## T3 Code browser");
       const withoutBrowser = await loadMcpBridge();
       assert.notInclude(
         (await withoutBrowser.handlers.get("before_agent_start")!(event, {
@@ -116,11 +114,12 @@ describe("Pi orchestration prompt section", () => {
         { systemPrompt: "base", systemPromptOptions: { sections } },
         { ui: { notify: assert.fail } },
       );
-      assert.include(JSON.stringify(sections), "## T3 Code browser");
+      assert.include(JSON.stringify(sections), "orchestrator_capabilities");
+      assert.notInclude(JSON.stringify(sections), "## T3 Code browser");
     }
   });
 
-  it("routes delegation according to the active Pi tools on each turn", async () => {
+  it("keeps delegation guidance unchanged when a native subagent is active", async () => {
     const bridge = await loadMcpBridge({ activatesOnRegistration: true });
     const sections: Record<string, string> = {};
     const start = () =>
@@ -129,12 +128,13 @@ describe("Pi orchestration prompt section", () => {
         { ui: { notify: assert.fail } },
       );
     assert.isUndefined(await start());
-    assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(false)[0]!);
-    assert.include(sections.t3_code_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
+    assert.include(sections.t3_code_orchestration, "orchestrator_capabilities");
+    assert.notInclude(sections.t3_code_orchestration, "pull_request_linking");
+    const instructions = sections.t3_code_orchestration;
 
     bridge.restoreActiveTools([...bridge.getActiveTools(), "subagent"]);
     await start();
-    assert.include(sections.t3_code_orchestration, t3CodeOrchestrationSections(true)[0]!);
+    assert.equal(sections.t3_code_orchestration, instructions);
   });
 });
 

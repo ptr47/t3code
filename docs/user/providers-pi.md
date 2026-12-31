@@ -11,6 +11,10 @@ Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) install
 - In **Launch arguments**, `--provider` must be paired with `--model`. Flags that alter Pi's execution mode or session selection are rejected because T3 Code manages them.
 - Update installer-managed Pi with `pi update`, or via your package manager (e.g. `nix profile upgrade pi`).
 
+## T3 tool exposure in this fork
+
+The Pi adapter uses a short delegation note in place of T3's longer orchestration, browser, and PR instructions.
+
 ## Features and extensions
 
 - **Models, thinking & speed**: Discovers Pi models, thinking levels, and `serviceTiers` (exposed as a speed picker).

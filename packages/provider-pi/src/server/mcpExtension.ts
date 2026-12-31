@@ -855,14 +855,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const orchestration = pi.getActiveTools().includes("subagent")
-      ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
-      : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
     const instructions =
-      orchestration +
-      "\n\n" +
-      piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
-      (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "");
+      "For T3 delegation, call orchestrator_capabilities before delegate_task. " +
+      "Use task_status to read a completed delegated task; do not poll running tasks.";
     const sections = event.systemPromptOptions?.sections;
     if (
       sections &&
