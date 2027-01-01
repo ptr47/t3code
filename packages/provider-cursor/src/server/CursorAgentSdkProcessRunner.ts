@@ -1,4 +1,4 @@
-import type { AgentMessage, RunResult, SteerAckOutcome } from "@cursor/sdk";
+import type { AgentMessage, RunResult, SteerAckOutcome, ToolApprovalRequest } from "@cursor/sdk";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -30,6 +30,7 @@ import {
   deserializeWorkerError,
   encodeWorkerFrame,
 } from "./CursorAgentSdkWorkerProtocol.ts";
+import type { CursorClearedGoal, CursorNativeGoal } from "./nativeGoal.ts";
 import { type CursorWorkerEnvironment, resolveWorkerEnvironment } from "./workerEnvironment.ts";
 
 const WORKER_CLOSE_TIMEOUT = Duration.seconds(3);
@@ -45,6 +46,12 @@ export interface CursorSdkWorkerLaunch {
 
 type RunQueueItem =
   | { readonly _tag: "delta"; readonly update: CursorAgentSdk.CursorAgentSdkUpdate }
+  | {
+      readonly _tag: "approval";
+      readonly approvalId: number;
+      readonly request: ToolApprovalRequest;
+    }
+  | { readonly _tag: "goal"; readonly goal: CursorNativeGoal | null; readonly continuing: boolean }
   | { readonly _tag: "done"; readonly ok: true; readonly result: RunResult }
   | {
       readonly _tag: "done";
@@ -369,6 +376,28 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               const run = activeRuns.get(parsed.sendId);
               if (run !== undefined && !run.doneEnqueued) {
                 Queue.offerUnsafe(run.queue, { _tag: "delta", update: parsed.update });
+              }
+              return Effect.void;
+            }
+            case "toolApproval": {
+              const run = activeRuns.get(parsed.sendId);
+              if (run !== undefined && !run.doneEnqueued) {
+                Queue.offerUnsafe(run.queue, {
+                  _tag: "approval",
+                  approvalId: parsed.approvalId,
+                  request: parsed.request,
+                });
+              }
+              return Effect.void;
+            }
+            case "goal": {
+              const run = activeRuns.get(parsed.sendId);
+              if (run !== undefined && !run.doneEnqueued) {
+                Queue.offerUnsafe(run.queue, {
+                  _tag: "goal",
+                  goal: parsed.goal,
+                  continuing: parsed.continuing,
+                });
               }
               return Effect.void;
             }
@@ -818,11 +847,16 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
         const sessionClosedDone = yield* Deferred.make<void>();
         const closeWorkerSession = Effect.suspend(() => {
           sessionClosed = true;
+          // A fork nobody took leaves no copy behind.
+          const discard = input.forkFrom !== undefined && !handedOff;
           return worker
             .drainBackgroundShellStops(sessionId)
             .pipe(
               Effect.andThen(
-                worker.request((id) => ({ id, type: "closeSession", sessionId }), "agent.close"),
+                worker.request(
+                  (id) => ({ id, type: "closeSession", sessionId, discard }),
+                  "agent.close",
+                ),
               ),
               Effect.timeoutOption(WORKER_CLOSE_TIMEOUT),
               Effect.ignore,
@@ -843,6 +877,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               operation: input.operation,
               ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
               ...(input.storeCwd === undefined ? {} : { storeCwd: input.storeCwd }),
+              ...(input.forkFrom === undefined ? {} : { forkFrom: input.forkFrom }),
               options: input.options,
               threadId: input.threadId,
               providerSessionId: input.providerSessionId,
@@ -856,7 +891,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                 openRejected = true;
               },
             },
-          )) as { readonly agentId: string };
+          )) as { readonly agentId: string; readonly editsRequestContext?: boolean };
           opened = true;
 
           const agentId = openedAgent.agentId;
@@ -882,8 +917,12 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
 
           const session = {
             agentId,
+            editsRequestContext: openedAgent.editsRequestContext === true,
             send: Effect.fn("CursorAgentSdkSession.send")(function* (sendInput) {
-              const loggedOptions = CursorAgentSdk.loggedCursorSendOptions(sendInput.options);
+              const loggedOptions = CursorAgentSdk.loggedCursorSendOptions(
+                sendInput.options,
+                sendInput.requestContext,
+              );
               yield* sendInput.resume === true
                 ? log({
                     direction: "outgoing",
@@ -942,10 +981,15 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                       ? {}
                       : { summarize: sendInput.summarize }),
                     ...(sendInput.resume === undefined ? {} : { resume: sendInput.resume }),
+                    ...(sendInput.requestContext === undefined
+                      ? {}
+                      : { requestContext: sendInput.requestContext }),
                     ...(sendInput.onBackgroundShell === undefined
                       ? {}
                       : { listenBackgroundShells: true }),
                     ...(onPromptReady === undefined ? {} : { confirmPrompt: true }),
+                    ...(sendInput.onToolApproval === undefined ? {} : { toolApproval: true }),
+                    ...(sendInput.onGoal === undefined ? {} : { controlGoal: true }),
                   },
                   sendInput.resume === true ? "run.resume" : "run.start",
                   {
@@ -997,6 +1041,52 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                       );
                       if (Exit.isFailure(deltaExit)) {
                         callbackFailure = { cause: Cause.squash(deltaExit.cause) };
+                      }
+                      continue;
+                    }
+                    if (item._tag === "approval") {
+                      const decide =
+                        callbackFailure === undefined ? sendInput.onToolApproval : undefined;
+                      // A child of this consumer, so the request ends with the run or its worker.
+                      yield* Effect.suspend(
+                        () =>
+                          decide?.(item.request) ??
+                          Effect.succeed(CursorAgentSdk.CURSOR_TOOL_APPROVAL_UNAVAILABLE),
+                      ).pipe(
+                        Effect.catchCause(() =>
+                          Effect.succeed(CursorAgentSdk.CURSOR_TOOL_APPROVAL_UNAVAILABLE),
+                        ),
+                        Effect.flatMap((decision) =>
+                          worker.request(
+                            (id) => ({
+                              id,
+                              type: "answerToolApproval",
+                              sendId,
+                              approvalId: item.approvalId,
+                              decision,
+                            }),
+                            "run.toolApproval",
+                          ),
+                        ),
+                        Effect.ignore,
+                        Effect.forkChild({ startImmediately: true }),
+                      );
+                      continue;
+                    }
+                    if (item._tag === "goal") {
+                      const proceed =
+                        callbackFailure === undefined && sendInput.onGoal !== undefined
+                          ? yield* sendInput
+                              .onGoal(item.goal, item.continuing)
+                              .pipe(Effect.catchCause(() => Effect.succeed(false)))
+                          : false;
+                      if (item.continuing) {
+                        yield* worker
+                          .request(
+                            (id) => ({ id, type: "answerGoal", sendId, proceed }),
+                            "run.goal",
+                          )
+                          .pipe(Effect.ignore);
                       }
                       continue;
                     }
@@ -1142,6 +1232,12 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                   result === null ? undefined : (result as CursorAgentSdk.CursorContextUsage),
                 ),
               ),
+            readGoal: worker
+              .request((id) => ({ id, type: "readGoal", sessionId }), "agent.goal")
+              .pipe(Effect.map((result) => result as CursorNativeGoal | null)),
+            clearGoal: worker
+              .request((id) => ({ id, type: "clearGoal", sessionId }), "agent.goal")
+              .pipe(Effect.map((result) => result as CursorClearedGoal | null)),
             runCheckpointed: (runId) =>
               worker
                 .request(
@@ -1166,7 +1262,7 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                     "agent.rewind",
                   ),
                 ),
-                Effect.asVoid,
+                Effect.map((rewound) => rewound !== false),
               ),
             isAlive: () => !sessionClosed && worker.isAlive(),
             ended: Effect.raceFirst(Deferred.await(sessionClosedDone), worker.ended),
@@ -1193,10 +1289,12 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               id: textGenerateId,
               type: "textGenerate",
               prompt: input.prompt,
+              images: input.images,
               apiKey: input.apiKey,
               model: input.model,
               cwd: input.cwd,
               stateRoot: input.stateRoot,
+              ...(input.investigation === undefined ? {} : { investigation: input.investigation }),
             },
             "textGenerate",
           )
